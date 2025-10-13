@@ -1,11 +1,9 @@
 import {
-  PrivateKey,
   AccountId,
   ContractFunctionParameters,
   Hbar,
   AccountBalanceQuery,
-  ContractCreateFlow,
-  ContractCreateTransaction // added
+  ContractCreateTransaction
 } from "@hiero-ledger/sdk";
 import { NETWORKS, setupClient } from "./get-client";
 import { getPrivateKey } from "./get-private-key";

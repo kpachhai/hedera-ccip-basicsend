@@ -1,8 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import "dotenv/config";
-import { deployContractToHedera } from "../../utils/deploy-hedera";
-import { ContractFunctionParameters } from "@hiero-ledger/sdk";
+import { deployContractToHedera } from "../../utils/deploy-hedera-contractcreateflow";
 
 /**
  * Step 2: Deploy CCIP Token Sender Contract
