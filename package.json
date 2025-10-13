@@ -5,7 +5,10 @@
   "type": "commonjs",
   "scripts": {
     "compile": "rimraf build && solcjs --bin --abi --optimize --base-path . --include-path node_modules --output-dir build contracts/ccip/BasicTokenSender.sol",
-    "deploy:ccip": "ts-node scripts/ccip/deploy-contract.ts",
+    "deploy:ccip": "npm deploy:ccip:flow",
+    "deploy:ccip:flow": "ts-node scripts/ccip/deploy-contract.ts flow",
+    "deploy:ccip:direct": "ts-node scripts/ccip/deploy-contract.ts direct",
+    "deploy:ccip:manual": "ts-node scripts/ccip/deploy-contract.ts manual",
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {

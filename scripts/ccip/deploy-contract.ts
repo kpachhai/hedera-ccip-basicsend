@@ -9,17 +9,24 @@ import {
 /**
  * Parse CLI args for mode.
  * Supports:
- *   --mode=flow | --mode=direct
- *   or positional: flow | direct
+ *   --mode=flow | --mode=direct | --mode=manual
+ *   or positional: flow | direct | manual
  */
 function parseModeArg(argv: string[]): DeployMode {
   const modeFlag = argv.find((a) => a.startsWith("--mode="));
   if (modeFlag) {
     const m = modeFlag.split("=")[1]?.trim().toLowerCase();
-    if (m === "flow" || m === "direct") return m;
+    if (m === "flow" || m === "direct" || m === "manual") return m;
   }
-  const positional = argv.find((a) => a === "flow" || a === "direct");
-  if (positional === "flow" || positional === "direct") return positional;
+  const positional = argv.find(
+    (a) => a === "flow" || a === "direct" || a === "manual"
+  );
+  if (
+    positional === "flow" ||
+    positional === "direct" ||
+    positional === "manual"
+  )
+    return positional;
   return "flow"; // default mirrors portal behavior
 }
 
@@ -68,7 +75,9 @@ async function deployCCIPSender() {
       `   Using mode: ${
         mode === "flow"
           ? "ContractCreateFlow (file create + append + contract create)"
-          : "ContractCreateTransaction (direct inline bytecode)"
+          : mode === "direct"
+          ? "ContractCreateTransaction (direct inline bytecode)"
+          : "Manual: FileCreate + FileAppend + ContractCreateTransaction"
       }`
     );
     console.log(
@@ -98,9 +107,7 @@ async function deployCCIPSender() {
     console.log(`   Bytecode File ID: ${result.bytecodeFileId}`);
     console.log("");
     console.log("💰 Cost Summary:");
-    console.log(
-      `   Total Cost: ${(result.deploymentCost / 100000000).toFixed(8)} ℏ`
-    );
+    console.log(`   Total Cost: ${(result.deploymentCost / 1e8).toFixed(8)} ℏ`);
     console.log(
       `   Deployment Time: ${(result.deploymentTimeMs / 1000).toFixed(2)}s`
     );
@@ -115,14 +122,7 @@ async function deployCCIPSender() {
     console.log("");
     console.log("📄 Transaction Hashes:");
     console.log(`   File Create: ${result.fileCreateHash}`);
-    console.log(`   Contract Create: ${result.contractCreateHash}`);
-    console.log("");
-    console.log("📝 Next Steps:");
-    console.log("   1. Fund this contract with HBAR or LINK for CCIP fees:");
-    console.log(`      Contract Address: 0x${result.contractAddress}`);
-    console.log(
-      "   2. Run step3_send-tokens.ts to execute cross-chain token transfer"
-    );
+    console.log(`   Contract Create: ${result.contractCreateHash as string}`);
     console.log("");
 
     return result;
