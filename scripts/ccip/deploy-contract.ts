@@ -1,7 +1,27 @@
 import * as fs from "fs";
 import * as path from "path";
 import "dotenv/config";
-import { deployContractToHedera } from "../../utils/deploy-hedera-contractcreateflow";
+import {
+  deployContractToHedera,
+  type DeployMode
+} from "../../utils/deploy-hedera";
+
+/**
+ * Parse CLI args for mode.
+ * Supports:
+ *   --mode=flow | --mode=direct
+ *   or positional: flow | direct
+ */
+function parseModeArg(argv: string[]): DeployMode {
+  const modeFlag = argv.find((a) => a.startsWith("--mode="));
+  if (modeFlag) {
+    const m = modeFlag.split("=")[1]?.trim().toLowerCase();
+    if (m === "flow" || m === "direct") return m;
+  }
+  const positional = argv.find((a) => a === "flow" || a === "direct");
+  if (positional === "flow" || positional === "direct") return positional;
+  return "flow"; // default mirrors portal behavior
+}
 
 /**
  * Step 2: Deploy CCIP Token Sender Contract
@@ -10,6 +30,8 @@ import { deployContractToHedera } from "../../utils/deploy-hedera-contractcreate
  * The contract will be used to send tokens cross-chain via Chainlink CCIP.
  */
 async function deployCCIPSender() {
+  const mode = parseModeArg(process.argv.slice(2));
+
   console.log("=".repeat(60));
   console.log("= CCIP Integration Testing - Step 2: Deploy Token Sender");
   console.log("=".repeat(60));
@@ -41,19 +63,29 @@ async function deployCCIPSender() {
     );
     console.log("");
 
-    console.log("🚀 Deploying BasicTokenSender contract to Hedera testnet...");
+    console.log(`🚀 Deploying BasicTokenSender contract to Hedera testnet...`);
+    console.log(
+      `   Using mode: ${
+        mode === "flow"
+          ? "ContractCreateFlow (file create + append + contract create)"
+          : "ContractCreateTransaction (direct inline bytecode)"
+      }`
+    );
     console.log(
       "   Note: Addresses are hardcoded in the contract (no constructor params)"
     );
     console.log("");
 
-    const result = await deployContractToHedera({
-      contractName: "BasicTokenSender",
-      bytecode: bytecode,
-      gasLimit: 1000000,
-      maxTransactionFee: 25,
-      fileMaxTransactionFee: 3
-    });
+    const result = await deployContractToHedera(
+      {
+        contractName: "BasicTokenSender",
+        bytecode: bytecode,
+        gasLimit: 1_000_000,
+        maxTransactionFee: 25,
+        fileMaxTransactionFee: 3
+      },
+      mode
+    );
 
     console.log("");
     console.log("=".repeat(60));
@@ -92,8 +124,6 @@ async function deployCCIPSender() {
       "   2. Run step3_send-tokens.ts to execute cross-chain token transfer"
     );
     console.log("");
-    console.log(`📄 Full log saved to: ${result.logFilePath}`);
-    console.log("=".repeat(60));
 
     return result;
   } catch (error) {

@@ -1,9 +1,10 @@
 import {
   AccountId,
-  ContractFunctionParameters,
-  Hbar,
   AccountBalanceQuery,
-  ContractCreateTransaction
+  ContractCreateTransaction,
+  ContractCreateFlow,
+  ContractFunctionParameters,
+  Hbar
 } from "@hiero-ledger/sdk";
 import { NETWORKS, setupClient } from "./get-client";
 import { getPrivateKey } from "./get-private-key";
@@ -11,13 +12,15 @@ import * as fs from "fs";
 import * as path from "path";
 import "dotenv/config";
 
+export type DeployMode = "flow" | "direct";
+
 export interface DeploymentConfig {
   contractName: string;
-  bytecode: string;
+  bytecode: string; // hex string; for Flow must be 0x-prefixed, for direct it will be converted to bytes
   constructorParams?: Buffer | ContractFunctionParameters;
   gasLimit?: number;
-  maxTransactionFee?: number;
-  fileMaxTransactionFee?: number;
+  maxTransactionFee?: number; // used for direct; for Flow it's logged only
+  fileMaxTransactionFee?: number; // unused with Flow (kept for compatibility)
 }
 
 export interface DeploymentResult {
@@ -25,37 +28,42 @@ export interface DeploymentResult {
   contractAddress: string | undefined;
   bytecodeFileId: string | undefined;
   contractName: string;
-  deploymentCost: number;
-  fileCreationCost: number;
-  contractCreationCost: number;
+  deploymentCost: number; // in tinybars
+  fileCreationCost: number; // 0 for both modes (not separable with Flow)
+  contractCreationCost: number; // equals total in both modes
   deploymentTimeMs: number;
-  fileCreateHash: string | undefined;
+  fileCreateHash: string | undefined; // undefined for both modes here
   contractCreateHash: string | undefined;
   logFilePath: string;
 }
 
 /**
- * Deploy contract to Hedera using ContractCreateTransaction with inline bytecode.
- * This avoids edge-cases seen with CreateContractFlow on some environments.
+ * Normalize hex bytecode to 0x-prefixed even-length hex string.
  */
-export async function deployContractToHedera(
-  config: DeploymentConfig
-): Promise<DeploymentResult> {
-  const {
-    contractName,
-    bytecode,
-    constructorParams,
-    gasLimit = 600000,
-    maxTransactionFee = 20,
-    fileMaxTransactionFee = 2 // unused in direct path, kept for compatibility
-  } = config;
+function normalizeHexBytecode(bytecode: string): {
+  hexWithPrefix: string;
+  byteLen: number;
+} {
+  let hex = (bytecode || "").trim();
+  if (hex.startsWith("0x")) hex = hex.slice(2);
+  if (!/^[0-9a-fA-F]*$/.test(hex)) {
+    throw new Error("Bytecode contains invalid hexadecimal characters");
+  }
+  if (hex.length % 2 !== 0) {
+    hex = "0" + hex;
+  }
+  const hexWithPrefix = "0x" + hex;
+  return { hexWithPrefix, byteLen: hex.length / 2 };
+}
 
-  // Create log file with timestamp
+/**
+ * Shared logging utility.
+ */
+function createLogger(contractName: string) {
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const logFileName = `deploy-${contractName.toLowerCase()}-${timestamp}.log`;
   const logFilePath = path.join(__dirname, "logs", logFileName);
 
-  // Ensure logs directory exists
   const logsDir = path.dirname(logFilePath);
   if (!fs.existsSync(logsDir)) {
     fs.mkdirSync(logsDir, { recursive: true });
@@ -86,25 +94,189 @@ export async function deployContractToHedera(
     logQueue.push(message);
     setImmediate(flushLogs);
   };
+
   const logError = (message: string) => {
     console.error(message);
     logQueue.push(message);
     setImmediate(flushLogs);
   };
 
-  // Load environment variables
+  const finalize = async () => {
+    while (logQueue.length > 0 || isWriting) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    logStream.end();
+  };
+
+  return { log, logError, finalize, logFilePath };
+}
+
+/**
+ * Deploy using ContractCreateTransaction with inline bytecode (direct path).
+ */
+async function deployDirect(
+  client: any,
+  cfg: Required<
+    Pick<
+      DeploymentConfig,
+      "contractName" | "bytecode" | "gasLimit" | "maxTransactionFee"
+    >
+  > & {
+    constructorParams?: Buffer | ContractFunctionParameters;
+  },
+  log: (msg: string) => void
+): Promise<{
+  contractId: string;
+  contractAddress: string;
+  deploymentCost: number;
+  contractCreateHash?: string;
+}> {
+  const {
+    contractName,
+    bytecode,
+    gasLimit,
+    maxTransactionFee,
+    constructorParams
+  } = cfg;
+
+  const clean = bytecode.startsWith("0x") ? bytecode.slice(2) : bytecode;
+  const bytecodeBytes = new Uint8Array(Buffer.from(clean, "hex"));
+  const createTx = new ContractCreateTransaction()
+    .setGas(gasLimit)
+    .setBytecode(bytecodeBytes)
+    .setMaxTransactionFee(new Hbar(maxTransactionFee));
+
+  if (constructorParams) {
+    if (constructorParams instanceof ContractFunctionParameters) {
+      createTx.setConstructorParameters(constructorParams);
+      log(
+        `🔧 Constructor parameters: ContractFunctionParameters (Hedera native)`
+      );
+    } else if (
+      Buffer.isBuffer(constructorParams) &&
+      constructorParams.length > 0
+    ) {
+      createTx.setConstructorParameters(constructorParams);
+      log(
+        `🔧 Constructor parameters: ${constructorParams.length} bytes (ABI encoded)`
+      );
+    } else {
+      log(`🔧 No constructor parameters`);
+    }
+  } else {
+    log(`🔧 No constructor parameters`);
+  }
+
+  const response = await createTx.execute(client);
+  const receipt = await response.getReceipt(client);
+
+  const contractId = receipt.contractId;
+  if (!contractId)
+    throw new Error("Contract creation failed - no contract ID returned");
+
+  const record = await response.getRecord(client);
+  const totalCostTinybars = record.transactionFee.toTinybars().toNumber();
+
+  log(`✅ Contract deployed (direct): ${contractId}`);
+  return {
+    contractId: contractId.toString(),
+    contractAddress: contractId.toSolidityAddress(),
+    deploymentCost: totalCostTinybars,
+    contractCreateHash: response.transactionHash?.toString()
+  };
+}
+
+/**
+ * Deploy using ContractCreateFlow (file create + append + contract create under the hood).
+ */
+async function deployFlow(
+  client: any,
+  cfg: Required<
+    Pick<DeploymentConfig, "contractName" | "bytecode" | "gasLimit">
+  > & {
+    constructorParams?: Buffer | ContractFunctionParameters;
+  },
+  log: (msg: string) => void
+): Promise<{
+  contractId: string;
+  contractAddress: string;
+  deploymentCost: number;
+  contractCreateHash?: string;
+}> {
+  const { contractName, bytecode, gasLimit, constructorParams } = cfg;
+
+  const { hexWithPrefix } = normalizeHexBytecode(bytecode);
+  const flow = new ContractCreateFlow()
+    .setGas(gasLimit)
+    .setBytecode(hexWithPrefix);
+
+  if (constructorParams) {
+    if (constructorParams instanceof ContractFunctionParameters) {
+      flow.setConstructorParameters(constructorParams);
+      log(
+        `🔧 Constructor parameters: ContractFunctionParameters (Hedera native)`
+      );
+    } else if (
+      Buffer.isBuffer(constructorParams) &&
+      constructorParams.length > 0
+    ) {
+      flow.setConstructorParameters(new Uint8Array(constructorParams));
+      log(
+        `🔧 Constructor parameters: ${constructorParams.length} bytes (ABI encoded)`
+      );
+    } else {
+      log(`🔧 No constructor parameters`);
+    }
+  } else {
+    log(`🔧 No constructor parameters`);
+  }
+
+  const response = await flow.execute(client);
+  const receipt = await response.getReceipt(client);
+
+  const contractId = receipt.contractId;
+  if (!contractId)
+    throw new Error("Contract creation failed - no contract ID returned");
+
+  const record = await response.getRecord(client);
+  const totalCostTinybars = record.transactionFee.toTinybars().toNumber();
+
+  log(`✅ Contract deployed (flow): ${contractId}`);
+  return {
+    contractId: contractId.toString(),
+    contractAddress: contractId.toSolidityAddress(),
+    deploymentCost: totalCostTinybars,
+    contractCreateHash: response.transactionHash?.toString()
+  };
+}
+
+/**
+ * Unified deployer that supports "direct" (ContractCreateTransaction) and "flow" (ContractCreateFlow).
+ */
+export async function deployContractToHedera(
+  config: DeploymentConfig,
+  mode: DeployMode = "flow"
+): Promise<DeploymentResult> {
+  const {
+    contractName,
+    bytecode,
+    constructorParams,
+    gasLimit = 600000,
+    maxTransactionFee = 20,
+    fileMaxTransactionFee = 2
+  } = config;
+
+  const { log, logError, finalize, logFilePath } = createLogger(contractName);
+
+  // Load env and set up client
   const privateKeyString = process.env.HEDERA_PRIVATE_KEY;
-  if (!privateKeyString) {
+  if (!privateKeyString)
     throw new Error("Please set HEDERA_PRIVATE_KEY environment variable");
-  }
   const accountId = process.env.HEDERA_ACCOUNT_ID;
-  if (!accountId) {
+  if (!accountId)
     throw new Error("Please set HEDERA_ACCOUNT_ID environment variable");
-  }
 
   const privateKey = getPrivateKey(privateKeyString);
-
-  // Setup client
   const client = await setupClient(
     process.env.HEDERA_NETWORK || NETWORKS.TESTNET
   );
@@ -114,7 +286,11 @@ export async function deployContractToHedera(
   const startTimestamp = new Date().toISOString();
 
   log("=".repeat(60));
-  log(`= Starting ${contractName} Contract Deployment to Hedera (Direct)`);
+  log(
+    `= Starting ${contractName} Contract Deployment to Hedera (${
+      mode === "flow" ? "Flow" : "Direct"
+    })`
+  );
   log("=".repeat(60));
   log(`Start Time: ${startTimestamp}`);
   log(`Account ID: ${accountId}`);
@@ -122,121 +298,127 @@ export async function deployContractToHedera(
   log(`Contract Name: ${contractName}`);
   log(`Bytecode Length: ${bytecode.length} characters`);
   log(`Gas Limit: ${gasLimit.toLocaleString()}`);
-  log(`Max Transaction Fee: ${maxTransactionFee} ℏ`);
-  log(`Using ContractCreateTransaction with inline bytecode`);
+  if (mode === "direct") {
+    log(`Max Transaction Fee: ${maxTransactionFee} ℏ`);
+    log(`Using ContractCreateTransaction with inline bytecode`);
+  } else {
+    log(`Max Transaction Fee (not set on Flow): ${maxTransactionFee} ℏ`);
+    log(`Using ContractCreateFlow (file create + append + contract create)`);
+  }
   log("");
 
   try {
-    // Validate bytecode
+    // Validate bytecode and size
     if (!bytecode || bytecode.length === 0) {
       throw new Error("Bytecode is empty or invalid");
     }
-
-    // Remove 0x prefix and whitespace if present
-    const cleanBytecode = (
-      bytecode.startsWith("0x") ? bytecode.slice(2) : bytecode
-    ).trim();
-    log(`🔍 Bytecode validation: ${cleanBytecode.length} characters`);
-
-    // Validate hexadecimal
-    if (!/^[0-9a-fA-F]+$/.test(cleanBytecode)) {
-      throw new Error("Bytecode contains invalid hexadecimal characters");
-    }
-
-    // Convert hex string to bytes
-    const bytecodeBytes = new Uint8Array(Buffer.from(cleanBytecode, "hex"));
-    const bytecodeSize = bytecodeBytes.length;
-    log(
-      `📏 Bytecode size: ${bytecodeSize} bytes (${cleanBytecode.length} hex chars)`
-    );
-
-    if (bytecodeSize > 1024 * 1024) {
-      throw new Error(`Bytecode too large: ${bytecodeSize} bytes (max: 1MB)`);
-    }
-
-    // Test network connectivity first
-    log("🌐 Testing network connectivity...");
-    try {
-      const balanceQuery = new AccountBalanceQuery().setAccountId(
-        AccountId.fromString(accountId)
-      );
-      const networkCheck = await balanceQuery.execute(client);
-      log(
-        `✅ Network connection successful. Account balance: ${networkCheck.hbars.toString()}`
-      );
-    } catch (networkError) {
-      log(`❌ Network connectivity test failed: ${networkError}`);
-      throw new Error(
-        `Network connectivity issue: ${
-          networkError instanceof Error
-            ? networkError.message
-            : String(networkError)
-        }`
-      );
-    }
-
-    // Build the contract create transaction with inline bytecode
-    log("🚀 Deploying contract using ContractCreateTransaction...");
-    const deployStartTime = Date.now();
-
-    const createTx = new ContractCreateTransaction()
-      .setGas(gasLimit)
-      .setBytecode(bytecodeBytes)
-      .setMaxTransactionFee(new Hbar(maxTransactionFee));
-
-    // Constructor parameters (none for BasicTokenSender, but kept for completeness)
-    if (constructorParams) {
-      if (constructorParams instanceof ContractFunctionParameters) {
-        createTx.setConstructorParameters(constructorParams);
-        log(
-          `🔧 Constructor parameters: ContractFunctionParameters (Hedera native)`
-        );
-      } else if (
-        Buffer.isBuffer(constructorParams) &&
-        constructorParams.length > 0
-      ) {
-        createTx.setConstructorParameters(constructorParams);
-        log(
-          `🔧 Constructor parameters: ${constructorParams.length} bytes (ABI encoded)`
-        );
-      } else {
-        log(`🔧 No constructor parameters`);
+    if (mode === "direct") {
+      const cleaned = (
+        bytecode.startsWith("0x") ? bytecode.slice(2) : bytecode
+      ).trim();
+      if (!/^[0-9a-fA-F]+$/.test(cleaned)) {
+        throw new Error("Bytecode contains invalid hexadecimal characters");
+      }
+      const byteLen = cleaned.length / 2;
+      log(`🔍 Bytecode validation: ${cleaned.length} characters`);
+      log(`📏 Bytecode size: ${byteLen} bytes (${cleaned.length} hex chars)`);
+      if (byteLen > 1024 * 1024) {
+        throw new Error(`Bytecode too large: ${byteLen} bytes (max: 1MB)`);
       }
     } else {
-      log(`🔧 No constructor parameters`);
+      const { hexWithPrefix, byteLen } = normalizeHexBytecode(bytecode);
+      log(`🔍 Bytecode validation: ${hexWithPrefix.length - 2} hex characters`);
+      log(
+        `📏 Bytecode size: ${byteLen} bytes (${
+          hexWithPrefix.length - 2
+        } hex chars)`
+      );
+      if (byteLen > 1024 * 1024) {
+        throw new Error(`Bytecode too large: ${byteLen} bytes (max: 1MB)`);
+      }
+      // we will pass original string; deployFlow re-normalizes and uses hex string
     }
 
-    // Execute and get receipt
-    const response = await createTx.execute(client);
-    log("⏳ Getting transaction receipt...");
-    const receipt = await response.getReceipt(client);
+    // Connectivity check
+    log("🌐 Testing network connectivity...");
+    const balanceQuery = new AccountBalanceQuery().setAccountId(
+      AccountId.fromString(accountId)
+    );
+    const networkCheck = await balanceQuery.execute(client);
+    log(
+      `✅ Network connection successful. Account balance: ${networkCheck.hbars.toString()}`
+    );
 
-    const contractId = receipt.contractId;
-    if (!contractId) {
-      throw new Error("Contract creation failed - no contract ID returned");
+    // Deploy
+    log(
+      `🚀 Deploying contract using ${
+        mode === "flow" ? "ContractCreateFlow" : "ContractCreateTransaction"
+      }...`
+    );
+    const deployStart = Date.now();
+
+    let result: {
+      contractId: string;
+      contractAddress: string;
+      deploymentCost: number;
+      contractCreateHash?: string;
+    } | null = null;
+
+    if (mode === "direct") {
+      result = await deployDirect(
+        client,
+        {
+          contractName,
+          bytecode,
+          gasLimit,
+          maxTransactionFee,
+          constructorParams
+        },
+        log
+      );
+    } else {
+      result = await deployFlow(
+        client,
+        {
+          contractName,
+          bytecode,
+          gasLimit,
+          constructorParams
+        },
+        log
+      );
     }
 
-    const record = await response.getRecord(client);
-    const totalCostTinybars = record.transactionFee.toTinybars().toNumber();
-
-    const deployEndTime = Date.now();
-    log(`✅ Contract deployed: ${contractId}`);
-    log(`⏱️ Contract deployment time: ${deployEndTime - deployStartTime}ms`);
+    const deployEnd = Date.now();
+    log(`⏱️ Contract deployment time: ${deployEnd - deployStart}ms`);
     log("");
 
+    const deploymentCost = result.deploymentCost;
+
     log("💰 DEPLOYMENT COST BREAKDOWN:");
-    log(
-      `💸 Total Cost: ${(totalCostTinybars / 100000000).toFixed(
-        8
-      )} ℏ (${totalCostTinybars.toLocaleString()} tinybars)`
-    );
-    log("   Note: Direct create embeds bytecode (no separate file costs)");
+    if (mode === "direct") {
+      log(
+        `💸 Total Cost: ${(deploymentCost / 100000000).toFixed(
+          8
+        )} ℏ (${deploymentCost.toLocaleString()} tinybars)`
+      );
+      log("   Note: Direct create embeds bytecode (no separate file costs)");
+    } else {
+      log(
+        `💸 Total Cost (Flow combined): ${(deploymentCost / 100000000).toFixed(
+          8
+        )} ℏ (${deploymentCost.toLocaleString()} tinybars)`
+      );
+      log(
+        "   Note: Flow includes file create/append + contract create in one fee"
+      );
+    }
     log("");
 
     log("📊 DEPLOYMENT SUMMARY:");
-    log(`🆔 Contract ID: ${contractId}`);
+    log(`🆔 Contract ID: ${result.contractId}`);
     log(`📝 Contract Name: ${contractName}`);
-    log(`🔗 Contract Address: 0x${contractId.toSolidityAddress()}`);
+    log(`🔗 Contract Address: 0x${result.contractAddress}`);
     log(`⛽ Gas Limit: ${gasLimit.toLocaleString()}`);
 
     const endTime = Date.now();
@@ -252,26 +434,22 @@ export async function deployContractToHedera(
     log("=".repeat(60));
     log(`📄 Log saved to: ${logFilePath}`);
 
-    while (logQueue.length > 0 || isWriting) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    logStream.end();
+    await finalize();
+    client.close();
 
-    const result: DeploymentResult = {
-      contractId: contractId.toString(),
-      contractAddress: contractId.toSolidityAddress(),
-      bytecodeFileId: undefined, // direct path
+    return {
+      contractId: result.contractId,
+      contractAddress: result.contractAddress,
+      bytecodeFileId: undefined,
       contractName,
-      deploymentCost: totalCostTinybars,
+      deploymentCost,
       fileCreationCost: 0,
-      contractCreationCost: totalCostTinybars,
+      contractCreationCost: deploymentCost,
       deploymentTimeMs: totalTime,
       fileCreateHash: undefined,
-      contractCreateHash: response.transactionHash?.toString(),
+      contractCreateHash: result.contractCreateHash,
       logFilePath
     };
-
-    return result;
   } catch (error) {
     const endTime = Date.now();
     logError("");
@@ -282,14 +460,9 @@ export async function deployContractToHedera(
       `Error: ${error instanceof Error ? error.message : String(error)}`
     );
     logError(`Log saved to: ${logFilePath}`);
-
-    while (logQueue.length > 0 || isWriting) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    logStream.end();
-    throw error;
-  } finally {
+    await finalize();
     client.close();
+    throw error;
   }
 }
 
@@ -355,13 +528,14 @@ export function encodeConstructorParams(
           Buffer.from(param.value.toString(16).padStart(64, "0"), "hex")
         );
         break;
-      case "address":
+      case "address": {
         const addr = (param.value as string).startsWith("0x")
           ? (param.value as string).slice(2)
           : (param.value as string);
         paramBuffers.push(Buffer.from(addr.padStart(64, "0"), "hex"));
         break;
-      case "string":
+      }
+      case "string": {
         const stringBuffer = Buffer.from(param.value, "utf8");
         paramBuffers.push(
           Buffer.from(dynamicOffset.toString(16).padStart(64, "0"), "hex")
@@ -382,6 +556,7 @@ export function encodeConstructorParams(
         dynamicData.push(dataBuffer);
         dynamicOffset += lengthBuffer.length + dataBuffer.length;
         break;
+      }
       default:
         throw new Error(`Unsupported parameter type: ${param.type}`);
     }

@@ -1,6 +1,6 @@
 # Hedera CCIP Token Sender - Deployment
 
-This project compiles and deploys the BasicTokenSender Solidity contract to Hedera (Hiero) Testnet using the latest @hiero-ledger/sdk. It includes a minimal CCIP `Client.sol` to avoid import issues on Hedera.
+This project compiles and deploys the BasicTokenSender Solidity contract to Hedera (Hiero) Testnet using the latest `@hiero-ledger/sdk`. It includes a minimal CCIP `Client.sol` to avoid import issues on Hedera.
 
 ## Prerequisites
 
@@ -49,19 +49,55 @@ You should see files like:
 - `build/contracts_ccip_BasicTokenSender_sol_BasicTokenSender.bin`
 - `build/contracts_ccip_BasicTokenSender_sol_BasicTokenSender.abi`
 
+## Choose deployment method
+
+You can deploy using one of two methods:
+
+1. ContractCreateFlow (default)
+
+- What it does: Under the hood, this performs FileCreate + FileAppend + ContractCreate in one combined operation.
+- Why use it: Robust for large bytecode, handles chunking automatically, mirrors the behavior in Hedera Portal.
+- How we pass bytecode: As a normalized 0x-prefixed hex string to `setBytecode()`.
+
+2. ContractCreateTransaction (direct)
+
+- What it does: Sends the contract bytecode directly in the transaction.
+- Why use it: Simple path that embeds bytecode inline and avoids file service; useful when you want a single transaction create.
+- How we pass bytecode: Convert the hex into bytes and pass a `Uint8Array` to `setBytecode()`.
+
+In both methods:
+
+- Optional constructor params can be supplied either as `ContractFunctionParameters` (recommended) or ABI-encoded bytes (`Buffer`).
+
 ## Deploy to Hedera Testnet
 
+The deploy script accepts a `--mode` argument:
+
+- `--mode=flow` uses `ContractCreateFlow` (default)
+- `--mode=direct` uses `ContractCreateTransaction`
+
+Examples:
+
 ```bash
+# Default (ContractCreateFlow)
 pnpm deploy:ccip
-# or
-npm run deploy:ccip
+
+# Explicitly choose Flow
+pnpm deploy:ccip -- --mode=flow
+
+# Use direct ContractCreateTransaction
+pnpm deploy:ccip -- --mode=direct
+
+# With npm
+npm run deploy:ccip -- --mode=flow
+npm run deploy:ccip -- --mode=direct
 ```
 
 What the deploy script does:
 
 - Validates bytecode and network connectivity
-- Uses `ContractCreateFlow` (automatic chunking) to deploy
-- Writes detailed logs to `utils/logs/deploy-basictokensender-*.log`
+- Uses your chosen mode to deploy
+- Writes detailed logs to `utils/logs/deploy-<contract>-<timestamp>.log`
 - Prints explorer links and transaction hashes
 
 Sample output includes:
@@ -69,6 +105,18 @@ Sample output includes:
 - Contract ID: `0.0.xxxxxxx`
 - Contract Address: `0x...` (EVM address derived from Contract ID)
 - HashScan links for contract and transactions
+
+## Under the hood
+
+- ContractCreateFlow
+
+  - Internally: FileCreateTransaction + FileAppendTransaction (for bytecode chunks) + ContractCreateTransaction
+  - We normalize the bytecode to an even-length, 0x-prefixed hex string because some SDK flows expect a hex string for file-append steps and will error with `ERROR_DECODING_BYTESTRING` if bytes are not formatted properly.
+
+- ContractCreateTransaction (direct)
+  - Sends the bytecode inline as bytes.
+  - We convert the hex into a `Uint8Array` and pass that to `setBytecode()`.
+  - This path avoids the file service and sometimes is more predictable in constrained environments. The total fee still includes all costs for the single transaction.
 
 ## Funding for CCIP fees
 
@@ -83,7 +131,8 @@ After deployment:
 - “Bytecode empty or invalid”: Run `pnpm compile` and ensure `build/...BasicTokenSender.bin` exists.
 - “Network connectivity issue”: Check internet, or try again shortly. Ensure `HEDERA_NETWORK=testnet`.
 - “Insufficient balance”: Top up your Testnet account in the portal or wallet.
-- solc include errors: Ensure `@openzeppelin/contracts` is installed (it is in package.json). The compile script includes `--include-path node_modules`.
+- If using Flow, ensure bytecode is passed as a hex string (the script normalizes this). If you manually integrate, always prefer a 0x hex string for `setBytecode()` on Flow.
+- If using direct, ensure the bytecode hex converts cleanly to bytes and is under 1MB.
 
 ## Notes
 
